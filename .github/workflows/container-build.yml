@@ -141,6 +141,9 @@ jobs:
       - name: Derive image metadata
         id: meta
         uses: docker/metadata-action@v5
+        env:
+          # Index annotations let GHCR link the package to the source repository.
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: index
         with:
           images: ${{ steps.ref.outputs.image }}
           tags: |
@@ -159,6 +162,7 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
           build-args: ${{ inputs.build-args }}
           provenance: mode=max
           sbom: true
