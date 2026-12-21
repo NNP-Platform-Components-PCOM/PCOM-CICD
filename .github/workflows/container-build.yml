@@ -87,6 +87,9 @@ on:
       scan-target:
         description: 'Reference the scan workflow should inspect.'
         value: ${{ jobs.build.outputs.scan-target }}
+      tags:
+        description: 'Image references that were tagged (one per line).'
+        value: ${{ jobs.build.outputs.tags }}
       image-artifact:
         description: 'Name of the exported image tarball artifact (empty when published).'
         value: ${{ jobs.build.outputs.image-artifact }}
@@ -101,6 +104,7 @@ jobs:
       image: ${{ steps.ref.outputs.image }}
       digest: ${{ steps.publish.outputs.digest }}
       version: ${{ steps.meta.outputs.version }}
+      tags: ${{ steps.meta.outputs.tags }}
       scan-target: ${{ steps.target.outputs.scan-target }}
       image-artifact: ${{ steps.ref.outputs.image-artifact }}
 
