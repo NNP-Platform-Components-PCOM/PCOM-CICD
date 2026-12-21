@@ -1,0 +1,94 @@
+name: Copy Docker Hub images to GHCR
+
+# Manual, one-off copy of already published images to GitHub Container Registry.
+# Nothing is rebuilt and Docker Hub is only read. Tags that already point to the
+# same digest on ghcr.io are skipped, so the run can safely be repeated.
+
+on:
+  workflow_dispatch:
+    inputs:
+      images:
+        description: 'Image names separated by spaces, or "all".'
+        required: true
+        default: all
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      images: ${{ steps.list.outputs.images }}
+    steps:
+      - name: List images
+        id: list
+        env:
+          IMAGES: ${{ inputs.images }}
+        run: |
+          set -euo pipefail
+          if [ "$IMAGES" = "all" ]; then
+            url="https://hub.docker.com/v2/repositories/nubonativesolution/?page_size=100"
+            names=""
+            while [ "$url" != "null" ]; do
+              page="$(curl -fsS --retry 3 "$url")"
+              names="$names $(jq -r '.results[].name | select(startswith("pcom-"))' <<<"$page")"
+              url="$(jq -r '.next' <<<"$page")"
+            done
+          else
+            names="$IMAGES"
+          fi
+          echo "images=$(tr ' ' '\n' <<<"$names" | jq -Rsc 'split("\n") | map(select(. != ""))')" >> "$GITHUB_OUTPUT"
+
+  copy:
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.images) }}
+    steps:
+      - name: Log in to both registries
+        env:
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+        run: |
+          skopeo login docker.io -u nubons --password-stdin <<<"$HUB_TOKEN"
+          skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GHCR_TOKEN"
+
+      - name: Copy tags
+        env:
+          NAME: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          src="docker.io/nubonativesolution/$NAME"
+          dst="ghcr.io/$(tr '[:upper:]' '[:lower:]' <<<"$GITHUB_REPOSITORY_OWNER")/$NAME"
+
+          url="https://hub.docker.com/v2/repositories/nubonativesolution/$NAME/tags?page_size=100"
+          : > tags.txt
+          while [ "$url" != "null" ]; do
+            page="$(curl -fsS --retry 3 "$url")"
+            jq -r '.results[] | "\(.name) \(.digest)"' <<<"$page" >> tags.txt
+            url="$(jq -r '.next' <<<"$page")"
+          done
+
+          digest_of() { skopeo inspect --raw "docker://$1" 2>/dev/null > m.json && echo "sha256:$(sha256sum m.json | cut -d' ' -f1)"; }
+
+          # One Docker Hub pull per digest; further tags are added within ghcr.io.
+          declare -A copied
+          failed=0
+          while read -r tag digest; do
+            if [ "$(digest_of "$dst:$tag" || true)" = "$digest" ]; then
+              echo "skip $tag"; copied[$digest]="$tag"; continue
+            fi
+            from="$src:$tag"
+            [ -n "${copied[$digest]:-}" ] && from="$dst:${copied[$digest]}"
+            if skopeo copy --all --preserve-digests --retry-times 3 "docker://$from" "docker://$dst:$tag"; then
+              copied[$digest]="$tag"
+            else
+              echo "::error::failed to copy $NAME:$tag"; failed=1
+            fi
+          done < tags.txt
+          echo "### $NAME: $(wc -l < tags.txt) tags" >> "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
