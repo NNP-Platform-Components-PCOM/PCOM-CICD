@@ -71,8 +71,8 @@ on:
       DOCKERHUB_TOKEN:
         description: 'Docker Hub access token (read/write).'
         required: true
-      GITLAB_REGISTRY_TOKEN:
-        description: 'GitLab token with write_registry. Needed only when the GitLab copy is enabled.'
+      GHCR_TOKEN:
+        description: 'Token with write:packages. The GHCR copy is skipped when it is not set.'
         required: false
 
 jobs:
@@ -97,53 +97,57 @@ jobs:
     secrets:
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
-  # Copy the published image to a GitLab container registry under the same tags.
-  # Enabled by the GITLAB_REGISTRY_IMAGE variable (host/group/project); the
-  # manifest is copied as is, so both registries serve the same digest.
-  gitlab:
+  # Copy the published image to GitHub Container Registry under the same tags.
+  # The manifest is copied as is, so both registries serve the same digest.
+  # GHCR_TOKEN is used so that calling repositories need no extra permissions.
+  ghcr:
     needs: build
-    if: github.event_name != 'pull_request' && vars.GITLAB_REGISTRY_IMAGE != ''
+    if: github.event_name != 'pull_request'
     runs-on: ${{ inputs.runner }}
     permissions:
       contents: read
+    env:
+      HAS_TOKEN: ${{ secrets.GHCR_TOKEN != '' }}
     steps:
+      - name: GHCR_TOKEN not set
+        if: env.HAS_TOKEN != 'true'
+        run: echo "::warning::GHCR_TOKEN is not set, so the image was not copied to ghcr.io."
+
       - name: Set up Docker Buildx
+        if: env.HAS_TOKEN == 'true'
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to Docker Hub
+        if: env.HAS_TOKEN == 'true'
         uses: docker/login-action@v3
         with:
           registry: ${{ inputs.registry }}
           username: ${{ inputs.registry-username }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Resolve GitLab registry host
-        id: host
-        env:
-          TARGET: ${{ vars.GITLAB_REGISTRY_IMAGE }}
-        run: echo "host=${TARGET%%/*}" >> "$GITHUB_OUTPUT"
-
-      - name: Log in to GitLab registry
+      - name: Log in to GitHub Container Registry
+        if: env.HAS_TOKEN == 'true'
         uses: docker/login-action@v3
         with:
-          registry: ${{ steps.host.outputs.host }}
-          username: ${{ vars.GITLAB_REGISTRY_USER }}
-          password: ${{ secrets.GITLAB_REGISTRY_TOKEN }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_TOKEN }}
 
-      - name: Copy image to GitLab registry
+      - name: Copy image to GitHub Container Registry
+        if: env.HAS_TOKEN == 'true'
         env:
-          TARGET: ${{ vars.GITLAB_REGISTRY_IMAGE }}
+          OWNER: ${{ github.repository_owner }}
           NAME: ${{ inputs.image-name }}
           SOURCE: ${{ needs.build.outputs.scan-target }}
           TAGS: ${{ needs.build.outputs.tags }}
         run: |
-          dest="$(printf '%s/%s' "${TARGET%/}" "$NAME" | tr '[:upper:]' '[:lower:]')"
+          dest="$(printf 'ghcr.io/%s/%s' "$OWNER" "$NAME" | tr '[:upper:]' '[:lower:]')"
           args=()
           while IFS= read -r ref; do
             [ -n "$ref" ] && args+=(--tag "$dest:${ref##*:}")
           done <<< "$TAGS"
           docker buildx imagetools create "${args[@]}" "$SOURCE"
-          { echo '### GitLab registry'; printf '%s\n' "${args[@]}" | grep -v '^--tag$'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo '### GitHub Container Registry'; printf '%s\n' "${args[@]}" | grep -v '^--tag$'; } >> "$GITHUB_STEP_SUMMARY"
 
   scan:
     needs: build
